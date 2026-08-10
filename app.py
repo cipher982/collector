@@ -164,6 +164,12 @@ if not _IP_SALT:
 
 app = Flask(__name__)
 
+# Static files carry no version in their URL (script.js, ping-eq.js), so a
+# long browser cache would keep serving stale JS after a deploy. Force
+# revalidation every load (ETag-based 304 when unchanged) so front-end fixes
+# (e.g. removing the broken web-vitals CDN) reach visitors promptly.
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+
 # Configure base path for subdirectory deployment (e.g., drose.io/collector)
 APPLICATION_ROOT = os.environ.get("APPLICATION_ROOT", "/")
 app.config["APPLICATION_ROOT"] = APPLICATION_ROOT

@@ -18,6 +18,7 @@ import hashlib
 import logging
 import os
 import json
+import secrets
 import socket
 from typing import Any, Dict
 
@@ -146,6 +147,16 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 
+# Privacy: never persist raw client IPs. Hash with the shared
+# EVENT_IP_HASH_SALT when configured; otherwise fall back to a
+# process-random salt so the stored value is always a hash (and not
+# trivially reversible, since the raw IP space is tiny). When the salt is
+# configured this hash matches the collector_events.ip_hash for the same
+# visitor; when unset the debug hash is still opaque.
+_IP_SALT = os.getenv("EVENT_IP_HASH_SALT")
+if not _IP_SALT:
+    _IP_SALT = secrets.token_hex(16)
+
 # ---------------------------------------------------------------------------
 # Flask & Socket.IO setup
 # ---------------------------------------------------------------------------
@@ -174,8 +185,20 @@ class PrefixMiddleware:
 if APPLICATION_ROOT != "/":
     app.wsgi_app = PrefixMiddleware(app.wsgi_app, prefix=APPLICATION_ROOT)
 
-# Thread-based async mode works out-of-the-box (no eventlet/gevent needed)
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+# Thread-based async mode works out-of-the-box (no eventlet/gevent needed).
+# Scope Socket.IO CORS to the origins that actually serve this app instead of
+# a broad wildcard: drose.io production plus common local dev hosts.
+# Override with CORS_ALLOWED_ORIGINS (comma-separated) if a different origin
+# must be allowed.
+_CORS_DEFAULT = [
+    "https://drose.io",
+    "http://localhost:5000",
+    "http://127.0.0.1:5000",
+    "http://localhost:5001",
+    "http://127.0.0.1:5001",
+]
+_CORS_ALLOWED = [o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", ",".join(_CORS_DEFAULT)).split(",") if o.strip()]
+socketio = SocketIO(app, cors_allowed_origins=_CORS_ALLOWED, async_mode="threading")
 
 # ---------------------------------------------------------------------------
 # Database initialisation (runs during application import)
@@ -349,7 +372,7 @@ def collect() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
         data: Dict[str, Any] = request.get_json(force=True) or {}
 
         insert_debug_record(
-            ip=get_client_ip(),
+            ip=_compute_ip_hash(ip=get_client_ip(), salt=_IP_SALT),
             browser_info=data.get("browser", {}),
             performance_data=data.get("performance", {}),
             fingerprints=data.get("fingerprints", {}),

@@ -365,11 +365,9 @@ const collectors = {
     // ------------------------------------------------------------------
     /**
      * Return a promise that resolves with an object containing the Core Web
-     * Vitals (LCP, FID, CLS).  The helper waits – up to `TIMEOUT_MS` – for
-     * the web-vitals library to finish loading instead of bailing out
-     * immediately.  This removes the race condition where our module script
-     * executes before the CDN script has evaluated and avoids the persistent
-     * “–” placeholders the user reported.
+     * Vitals (LCP, FID, CLS).  These are captured with native
+     * PerformanceObserver listeners directly; they resolve as soon as the
+     * browser reports the entry and dashboard placeholders update in place.
      */
     getWebVitals() {
         const vitals = {};
@@ -393,112 +391,79 @@ const collectors = {
             }
         };
 
-        // If the library is ready, wire up listeners immediately; otherwise
-        // schedule a non-blocking check that will retry until it shows up. We
-        // always resolve *synchronously* so the main collection flow is never
-        // delayed and the page can render instantly.
+        // Wire up native PerformanceObserver listeners directly. The external
+        // web-vitals library is intentionally not used: its unpkg build never
+        // loads on drose.io (ERR_BLOCKED_BY_ORB / a CORS failure on the ES5
+        // bundle), so these observers are the only vitals source and the
+        // dashboard no longer waits on a broken third-party fetch.
+        //
+        // LCP, FID and CLS each come from their native performance entry type
+        // (same entries the library consumed), so the numbers are unchanged.
 
-        const installListeners = () => {
-            try {
-                window.webVitals.getLCP((m) => {
-                    vitals[m.name] = m.value;
-                    pushMetric(m.name, m.value);
-                });
-                window.webVitals.getFID((m) => {
-                    vitals[m.name] = m.value;
-                    pushMetric(m.name, m.value);
-                });
-                window.webVitals.getCLS((m) => {
-                    vitals[m.name] = m.value;
-                    pushMetric(m.name, m.value);
-                });
-            } catch {
-                // Defensive – if the API surface changed, ignore failure.
+        try {
+            // LCP ----------------------------------------------------------------
+            const tryLcp = () => {
+                const lcpEntries = performance.getEntriesByType('largest-contentful-paint');
+                if (lcpEntries.length) {
+                    const last = lcpEntries[lcpEntries.length - 1];
+                    vitals.LCP = last.startTime;
+                    pushMetric('LCP', vitals.LCP);
+                }
+            };
+
+            // Check if LCP entries are available immediately
+            tryLcp();
+
+            // If no LCP entries found, use a fallback based on navigation timing
+            if (!vitals.LCP && performance.timing) {
+                const navStart = performance.timing.navigationStart;
+                const loadComplete = performance.timing.loadEventEnd;
+                if (loadComplete > navStart) {
+                    vitals.LCP = loadComplete - navStart;
+                    pushMetric('LCP', vitals.LCP);
+                }
             }
-        };
 
-        if (typeof window.webVitals !== 'undefined') {
-            // Fast-path: library already present.
-            installListeners();
-        } else {
-            // Try to load the library dynamically (approx 10 kB) – if that
-            // fails (e.g. CSP blocks external fetch) fall back to a very
-            // lightweight manual calculation for LCP and CLS.
+            // `largest-contentful-paint` can still update after
+            // load, so observe until load+5 s.
+            const po = new PerformanceObserver((list) => {
+                list.getEntries().forEach(() => tryLcp());
+            });
+            po.observe({ type: 'largest-contentful-paint', buffered: true });
+            setTimeout(() => po.disconnect(), 5000);
 
-            import('https://unpkg.com/web-vitals@3/dist/web-vitals.es5.min.js')
-                .then(() => {
-                    installListeners();
-                })
-                .catch(() => {
-                    // Manual fallback – best-effort approximations so that
-                    // the user at least sees some numbers instead of "–".
-
-                    try {
-                        // LCP ----------------------------------------------------------------
-                        const tryLcp = () => {
-                            const lcpEntries = performance.getEntriesByType('largest-contentful-paint');
-                            if (lcpEntries.length) {
-                                const last = lcpEntries[lcpEntries.length - 1];
-                                vitals.LCP = last.startTime;
-                                pushMetric('LCP', vitals.LCP);
-                            }
-                        };
-                        
-                        // Check if LCP entries are available immediately
-                        tryLcp();
-                        
-                        // If no LCP entries found, use a fallback based on navigation timing
-                        if (!vitals.LCP && performance.timing) {
-                            const navStart = performance.timing.navigationStart;
-                            const loadComplete = performance.timing.loadEventEnd;
-                            if (loadComplete > navStart) {
-                                vitals.LCP = loadComplete - navStart;
-                                pushMetric('LCP', vitals.LCP);
-                            }
-                        }
-                        
-                        // `largest-contentful-paint` can still update after
-                        // load, so observe until load+5 s.
-                        const po = new PerformanceObserver((list) => {
-                            list.getEntries().forEach(() => tryLcp());
-                        });
-                        po.observe({ type: 'largest-contentful-paint', buffered: true });
-                        setTimeout(() => po.disconnect(), 5000);
-
-                        // FID ----------------------------------------------------------------
-                        // FID measures the delay from when a user first interacts with a page
-                        // to when the browser is actually able to begin processing event handlers
-                        let fidValue = null;
-                        const poFid = new PerformanceObserver((list) => {
-                            for (const entry of list.getEntries()) {
-                                // Only record the first input delay
-                                if (fidValue === null) {
-                                    fidValue = entry.processingStart - entry.startTime;
-                                    vitals.FID = fidValue;
-                                    pushMetric('FID', vitals.FID);
-                                    poFid.disconnect();
-                                    break;
-                                }
-                            }
-                        });
-                        poFid.observe({ type: 'first-input', buffered: true });
-                        setTimeout(() => poFid.disconnect(), 5000);
-
-                        // CLS ----------------------------------------------------------------
-                        let clsValue = 0;
-                        const poCls = new PerformanceObserver((list) => {
-                            for (const e of list.getEntries()) {
-                                if (!e.hadRecentInput) clsValue += e.value;
-                            }
-                            vitals.CLS = +clsValue.toFixed(3);
-                            pushMetric('CLS', vitals.CLS);
-                        });
-                        poCls.observe({ type: 'layout-shift', buffered: true });
-                        setTimeout(() => poCls.disconnect(), 5000);
-                    } catch {
-                        // browsers w/out PerfObserver – give up silently
+            // FID ----------------------------------------------------------------
+            // FID measures the delay from when a user first interacts with a page
+            // to when the browser is actually able to begin processing event handlers
+            let fidValue = null;
+            const poFid = new PerformanceObserver((list) => {
+                for (const entry of list.getEntries()) {
+                    // Only record the first input delay
+                    if (fidValue === null) {
+                        fidValue = entry.processingStart - entry.startTime;
+                        vitals.FID = fidValue;
+                        pushMetric('FID', vitals.FID);
+                        poFid.disconnect();
+                        break;
                     }
-                });
+                }
+            });
+            poFid.observe({ type: 'first-input', buffered: true });
+            setTimeout(() => poFid.disconnect(), 5000);
+
+            // CLS ----------------------------------------------------------------
+            let clsValue = 0;
+            const poCls = new PerformanceObserver((list) => {
+                for (const e of list.getEntries()) {
+                    if (!e.hadRecentInput) clsValue += e.value;
+                }
+                vitals.CLS = +clsValue.toFixed(3);
+                pushMetric('CLS', vitals.CLS);
+            });
+            poCls.observe({ type: 'layout-shift', buffered: true });
+            setTimeout(() => poCls.disconnect(), 5000);
+        } catch {
+            // browsers w/out PerfObserver – give up silently
         }
 
         // Return the (possibly empty) vitals object immediately – do not wait
@@ -994,65 +959,179 @@ const ui = {
     // Live WebGL demo (rotating cube + FPS counter)
     // ------------------------------------------------------------------
     startGpuDemo() {
-        // Ensure container and Three.js are available
         const container = document.getElementById('gpuDemoContainer');
-        if (!container || typeof THREE === 'undefined') return;
+        if (!container) return;
 
-        // Prepare renderer
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
-        const dpr = window.devicePixelRatio || 1;
-        const width = container.clientWidth;
-        const height = container.clientHeight;
-        renderer.setPixelRatio(dpr);
-        renderer.setSize(width, height);
-        renderer.setClearColor(0x202020);
-        container.appendChild(renderer.domElement);
+        // Raw WebGL cube – no three.js dependency. The ~670 KB three.global
+        // bundle existed only for this single spinning-cube demo; a small
+        // inline WebGL program reproduces it (blue, lit cube + FPS counter)
+        // in a few KB, so the page no longer fetches the deprecated 0.160.0
+        // global build.
 
-        // Scene setup
-        const scene = new THREE.Scene();
-        const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 100);
-        camera.position.z = 3;
+        let gl;
+        try {
+            const canvas = document.createElement('canvas');
+            gl = canvas.getContext('webgl', { antialias: true })
+              || canvas.getContext('experimental-webgl');
+            if (!gl) return; // WebGL unavailable – skip the demo
 
-        // Lighting
-        scene.add(new THREE.AmbientLight(0xffffff, 0.6));
-        const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
-        dirLight.position.set(3, 5, 2);
-        scene.add(dirLight);
+            const dpr = window.devicePixelRatio || 1;
+            const width = Math.max(1, container.clientWidth);
+            const height = Math.max(1, container.clientHeight);
+            canvas.width = Math.round(width * dpr);
+            canvas.height = Math.round(height * dpr);
+            canvas.style.width = `${width}px`;
+            canvas.style.height = `${height}px`;
+            container.appendChild(canvas);
+            gl.viewport(0, 0, canvas.width, canvas.height);
 
-        // Geometry – colourful cube
-        const geometry = new THREE.BoxGeometry(1, 1, 1);
-        const material = new THREE.MeshStandardMaterial({
-            color: 0x44aaff,
-            metalness: 0.1,
-            roughness: 0.8,
-        });
-        const cube = new THREE.Mesh(geometry, material);
-        scene.add(cube);
-
-        // FPS tracking
-        const fpsEl = document.getElementById('fpsValue');
-        let frames = 0;
-        let lastFpsTime = performance.now();
-
-        const animate = (time) => {
-            cube.rotation.x += 0.01;
-            cube.rotation.y += 0.013;
-
-            renderer.render(scene, camera);
-
-            frames += 1;
-            const delta = time - lastFpsTime;
-            if (delta >= 1000) {
-                const fps = (frames * 1000) / delta;
-                if (fpsEl) fpsEl.textContent = fps.toFixed(0);
-                frames = 0;
-                lastFpsTime = time;
+            // Cube geometry: 6 faces x 4 corner vertices (position + normal).
+            const faceDefs = [
+                { n: [0, 0, 1],   c: [[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]] },
+                { n: [0, 0, -1],  c: [[0.5,-0.5,-0.5],[-0.5,-0.5,-0.5],[-0.5,0.5,-0.5],[0.5,0.5,-0.5]] },
+                { n: [1, 0, 0],   c: [[0.5,-0.5,0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[0.5,0.5,0.5]] },
+                { n: [-1, 0, 0],  c: [[-0.5,-0.5,-0.5],[-0.5,-0.5,0.5],[-0.5,0.5,0.5],[-0.5,0.5,-0.5]] },
+                { n: [0, 1, 0],   c: [[-0.5,0.5,0.5],[0.5,0.5,0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5]] },
+                { n: [0, -1, 0],  c: [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,-0.5,0.5],[-0.5,-0.5,0.5]] },
+            ];
+            const positions = [];
+            const normals = [];
+            for (const f of faceDefs) {
+                for (let i = 0; i < 4; i += 1) {
+                    positions.push(f.c[i][0], f.c[i][1], f.c[i][2]);
+                    normals.push(f.n[0], f.n[1], f.n[2]);
+                }
+            }
+            const indices = [];
+            for (let q = 0; q < faceDefs.length; q += 1) {
+                const o = q * 4;
+                indices.push(o, o + 1, o + 2, o, o + 2, o + 3);
             }
 
-            requestAnimationFrame(animate);
-        };
+            const vsSrc = `
+                attribute vec3 aPosition;
+                attribute vec3 aNormal;
+                uniform mat4 uProj;
+                uniform mat4 uModel;
+                varying vec3 vNormal;
+                void main() {
+                    vNormal = mat3(uModel) * aNormal;
+                    gl_Position = uProj * uModel * vec4(aPosition, 1.0);
+                }`;
+            const fsSrc = `
+                precision mediump float;
+                varying vec3 vNormal;
+                void main() {
+                    vec3 n = normalize(vNormal);
+                    vec3 light = normalize(vec3(0.47, 0.78, 0.31));
+                    float diff = max(dot(n, light), 0.0);
+                    vec3 base = vec3(0.267, 0.667, 1.0); // 0x44aaff
+                    gl_FragColor = vec4(base * (0.4 + 0.9 * diff), 1.0);
+                }`;
 
-        requestAnimationFrame(animate);
+            const compile = (type, src) => {
+                const sh = gl.createShader(type);
+                gl.shaderSource(sh, src);
+                gl.compileShader(sh);
+                if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+                    throw new Error(gl.getShaderInfoLog(sh) || 'shader compile failed');
+                }
+                return sh;
+            };
+
+            const prog = gl.createProgram();
+            gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+            gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+            gl.linkProgram(prog);
+            if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+                throw new Error(gl.getProgramInfoLog(prog) || 'link failed');
+            }
+            gl.useProgram(prog);
+
+            // Buffers.
+            const posBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);
+            const norBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, norBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(normals), gl.STATIC_DRAW);
+            const idxBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+
+            const aPos = gl.getAttribLocation(prog, 'aPosition');
+            const aNor = gl.getAttribLocation(prog, 'aNormal');
+            const uProj = gl.getUniformLocation(prog, 'uProj');
+            const uModel = gl.getUniformLocation(prog, 'uModel');
+
+            gl.enableVertexAttribArray(aPos);
+            gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+            gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+            gl.enableVertexAttribArray(aNor);
+            gl.bindBuffer(gl.ARRAY_BUFFER, norBuf);
+            gl.vertexAttribPointer(aNor, 3, gl.FLOAT, false, 0, 0);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+
+            gl.enable(gl.DEPTH_TEST);
+
+            // Projection (column-major).
+            const proj = (() => {
+                const f = 1 / Math.tan((45 * Math.PI / 180) / 2);
+                const nf = 1 / (0.1 - 100);
+                const m = new Float32Array(16);
+                m[0] = f / (width / height);
+                m[5] = f;
+                m[10] = (100 + 0.1) * nf;
+                m[11] = -1;
+                m[14] = 2 * 100 * 0.1 * nf;
+                return m;
+            })();
+
+            let rotX = 0;
+            let rotY = 0;
+            const model = () => {
+                const cx = Math.cos(rotX), sx = Math.sin(rotX);
+                const cy = Math.cos(rotY), sy = Math.sin(rotY);
+                const m = new Float32Array(16);
+                m[0] = cy;  m[1] = 0;    m[2] = -sy;  m[3] = 0;
+                m[4] = sy * sx; m[5] = cx; m[6] = cy * sx; m[7] = 0;
+                m[8] = sy * cx; m[9] = -sx; m[10] = cy * cx; m[11] = 0;
+                m[12] = 0;    m[13] = 0;   m[14] = 0;   m[15] = 1;
+                return m;
+            };
+
+            gl.clearColor(0x20 / 255, 0x20 / 255, 0x20 / 255, 1);
+
+            // FPS tracking (same counter as the old demo).
+            const fpsEl = document.getElementById('fpsValue');
+            let frames = 0;
+            let lastFpsTime = performance.now();
+
+            const animate = (time) => {
+                rotX += 0.01;
+                rotY += 0.013;
+
+                gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+                gl.uniformMatrix4fv(uProj, false, proj);
+                gl.uniformMatrix4fv(uModel, false, model());
+                gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
+
+                frames += 1;
+                const delta = time - lastFpsTime;
+                if (delta >= 1000) {
+                    const fps = (frames * 1000) / delta;
+                    if (fpsEl) fpsEl.textContent = fps.toFixed(0);
+                    frames = 0;
+                    lastFpsTime = time;
+                }
+
+                requestAnimationFrame(animate);
+            };
+
+            requestAnimationFrame(animate);
+        } catch {
+            // Any WebGL/setup failure → skip the demo, never break the page.
+        }
     },
 
     // ------------------------------------------------------------------

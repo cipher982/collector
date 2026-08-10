@@ -160,7 +160,9 @@
     <!-- -----------------------------------------------------------------
          Scripts
     ------------------------------------------------------------------ -->
-    <script type="module" src="{{ url_for('static', filename='script.js') }}"></script>
-    <script type="module" src="{{ url_for('static', filename='ping-eq.js') }}"></script>
+    <!-- Versioned so Cloudflare/browser cache-bust on front-end changes.
+         Bump __V when static/script.js or static/ping-eq.js change. -->
+    <script type="module" src="{{ url_for('static', filename='script.js') }}?__V=20260810"></script>
+    <script type="module" src="{{ url_for('static', filename='ping-eq.js') }}?__V=20260810"></script>
 </body>
 </html>

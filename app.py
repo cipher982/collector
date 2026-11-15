@@ -15,12 +15,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import logging
 import os
 import json
 import secrets
 import socket
-from typing import Any, Dict
+import threading
+from collections import OrderedDict, deque
+from ipaddress import IPv4Network, IPv6Network
+from time import monotonic
+from typing import Any
+
+from werkzeug.exceptions import HTTPException
 
 # ``flask`` is an optional runtime dependency during *unit* test execution –
 # CI environments may purposefully avoid heavyweight installs (like the full
@@ -48,6 +55,7 @@ except ModuleNotFoundError:  # pragma: no cover – stub for CI
     class _FakeRequest:  # noqa: D401 – very thin shim
         def __init__(self):
             self.remote_addr = ""
+            self.headers: dict[str, str] = {}
             self._json = None
 
         def get_json(self, force: bool = True):  # noqa: D401 – mimics Flask API
@@ -169,6 +177,7 @@ app = Flask(__name__)
 # revalidation every load (ETag-based 304 when unchanged) so front-end fixes
 # (e.g. removing the broken web-vitals CDN) reach visitors promptly.
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
 
 # Configure base path for subdirectory deployment (e.g., drose.io/collector)
 APPLICATION_ROOT = os.environ.get("APPLICATION_ROOT", "/")
@@ -254,18 +263,113 @@ def _socket_emit(event: str, data) -> None:  # noqa: D401 – thin wrapper
 # ---------------------------------------------------------------------------
 
 
-def get_client_ip() -> str:
-    """Extract real client IP, respecting proxy headers.
+_TRUSTED_PROXY_NETWORKS: tuple[IPv4Network | IPv6Network, ...] = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+_RATE_LIMIT_MAX_BUCKETS = 10_000
+_RATE_LIMIT_BUCKETS: OrderedDict[str, deque[float]] = OrderedDict()
+_RATE_LIMIT_LOCK = threading.Lock()
+_BW_MAX_BYTES = 500_000
+_BW_BUF = b"x" * _BW_MAX_BYTES
 
-    Checks common proxy headers in order of preference and falls back to
-    the direct connection address if no proxy headers are present.
-    """
-    # Check common proxy headers in order of preference
-    for header in ("CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"):
-        if ip := request.headers.get(header):
-            # X-Forwarded-For can be comma-separated; take first
-            return ip.split(",")[0].strip()
-    return request.remote_addr or ""
+
+def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    if "%" in candidate:
+        candidate = candidate.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_trusted_proxy_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return any(ip in net for net in _TRUSTED_PROXY_NETWORKS)
+
+
+def get_client_ip() -> str:
+    """Extract real client IP, trusting forwarding headers only from trusted proxies."""
+    peer_raw = (request.remote_addr or "").strip()
+    peer_ip = _parse_ip(peer_raw)
+    if peer_ip is None or not _is_trusted_proxy_ip(peer_ip):
+        return str(peer_ip) if peer_ip is not None else peer_raw
+
+    if cf_ip := request.headers.get("CF-Connecting-IP"):
+        parsed_cf = _parse_ip(cf_ip)
+        if parsed_cf is not None:
+            return str(parsed_cf)
+
+    if real_ip := request.headers.get("X-Real-IP"):
+        parsed_real = _parse_ip(real_ip)
+        if parsed_real is not None and not _is_trusted_proxy_ip(parsed_real):
+            return str(parsed_real)
+
+    if xff := request.headers.get("X-Forwarded-For"):
+        parsed_hops = [ip for part in xff.split(",") if (ip := _parse_ip(part)) is not None]
+        for hop in reversed(parsed_hops):
+            if not _is_trusted_proxy_ip(hop):
+                return str(hop)
+        if parsed_hops:
+            return str(parsed_hops[-1])
+
+    if real_ip := request.headers.get("X-Real-IP"):
+        parsed_real = _parse_ip(real_ip)
+        if parsed_real is not None:
+            return str(parsed_real)
+
+    return str(peer_ip)
+
+
+def _get_ingest_rate_limit() -> tuple[int, int]:
+    try:
+        count = int(os.getenv("COLLECTOR_RATE_LIMIT_COUNT", "120"))
+    except ValueError:
+        count = 120
+    try:
+        window = int(os.getenv("COLLECTOR_RATE_LIMIT_WINDOW_SECONDS", "60"))
+    except ValueError:
+        window = 60
+    return (count if count > 0 else 120), (window if window > 0 else 60)
+
+
+def _is_rate_limited(client_ip: str) -> bool:
+    key = client_ip or "unknown"
+    max_requests, window_seconds = _get_ingest_rate_limit()
+    now = monotonic()
+    oldest_allowed = now - window_seconds
+
+    with _RATE_LIMIT_LOCK:
+        stale_keys = [k for k, bucket in _RATE_LIMIT_BUCKETS.items() if not bucket or bucket[-1] < oldest_allowed]
+        for k in stale_keys:
+            del _RATE_LIMIT_BUCKETS[k]
+
+        bucket = _RATE_LIMIT_BUCKETS.get(key)
+        if bucket is None:
+            while len(_RATE_LIMIT_BUCKETS) >= _RATE_LIMIT_MAX_BUCKETS:
+                _RATE_LIMIT_BUCKETS.popitem(last=False)
+            bucket = deque()
+            _RATE_LIMIT_BUCKETS[key] = bucket
+        else:
+            _RATE_LIMIT_BUCKETS.move_to_end(key)
+            while bucket and bucket[0] < oldest_allowed:
+                bucket.popleft()
+
+        if len(bucket) >= max_requests:
+            return True
+        bucket.append(now)
+        return False
 
 
 def _events_enabled() -> bool:
@@ -306,12 +410,34 @@ def index():  # noqa: D401 – Flask view
     )
 
 
+def _is_scalar(value: Any) -> bool:
+    return value is None or (isinstance(value, (str, int, float)) and not isinstance(value, bool))
+
+
+def _timing_diff(timing: dict[str, Any], end_key: str, start_key: str = "navigationStart") -> float | int | None:
+    end_val = timing.get(end_key)
+    start_val = timing.get(start_key, 0) if start_key == "navigationStart" else timing.get(start_key)
+    if end_val is None or isinstance(end_val, bool) or not isinstance(end_val, (int, float)):
+        return None
+    if start_val is None or isinstance(start_val, bool) or not isinstance(start_val, (int, float)):
+        return None
+    if start_key != "navigationStart" and not start_val:
+        return None
+    if not end_val:
+        return None
+    return end_val - start_val
+
+
 @app.route("/event", methods=["POST"])
 def event() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
     """Receive a single event payload and append to collector_events.
 
     Rejects request bodies larger than 256KB.
     """
+
+    ip = get_client_ip()
+    if _is_rate_limited(ip):
+        return jsonify({"message": "Rate limit exceeded"}), 429
 
     max_bytes = 256 * 1024
     raw_len = request.content_length
@@ -332,16 +458,31 @@ def event() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
         if raw_body is not None:
             data = json.loads(raw_body.decode("utf-8") or "{}")
         else:
-            data = request.get_json(force=True) or {}
+            data = request.get_json(force=True)
         if not isinstance(data, dict):
             return jsonify({"message": "Invalid JSON"}), 400
     except Exception:
         return jsonify({"message": "Invalid JSON"}), 400
 
     required = ("visitor_id", "session_id", "pageview_id", "event_type")
-    missing = [k for k in required if not data.get(k)]
+    missing = [k for k in required if not isinstance(data.get(k), str) or not data[k].strip()]
     if missing:
         return jsonify({"message": "Missing required fields", "missing": missing}), 400
+    for key in required:
+        if len(data[key]) > 256:
+            return jsonify({"message": f"Field '{key}' exceeds maximum length"}), 400
+
+    for str_opt in ("path", "referrer"):
+        val = data.get(str_opt)
+        if val is not None and not isinstance(val, str):
+            return jsonify({"message": f"Field '{str_opt}' must be a string"}), 400
+
+    if not _is_scalar(data.get("client_timestamp")):
+        return jsonify({"message": "Field 'client_timestamp' must be a scalar"}), 400
+
+    payload_obj = data.get("payload")
+    if payload_obj is not None and not isinstance(payload_obj, dict):
+        return jsonify({"message": "Field 'payload' must be an object"}), 400
 
     seq_val = data.get("seq", 0)
     if seq_val is None:
@@ -349,22 +490,21 @@ def event() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
     if isinstance(seq_val, bool) or not isinstance(seq_val, int):
         return jsonify({"message": "seq must be an integer"}), 400
 
-    ip = get_client_ip()
     salt = os.getenv("EVENT_IP_HASH_SALT")
     ip_hash = _compute_ip_hash(ip=ip, salt=salt)
 
     insert_event(
         client_timestamp=data.get("client_timestamp"),
-        visitor_id=str(data["visitor_id"]),
-        session_id=str(data["session_id"]),
-        pageview_id=str(data["pageview_id"]),
-        event_type=str(data["event_type"]),
+        visitor_id=data["visitor_id"].strip(),
+        session_id=data["session_id"].strip(),
+        pageview_id=data["pageview_id"].strip(),
+        event_type=data["event_type"].strip(),
         seq=seq_val,
         path=data.get("path"),
         referrer=data.get("referrer"),
         ip_hash=ip_hash,
         user_agent=request.headers.get("User-Agent"),
-        payload=data.get("payload") if isinstance(data.get("payload"), dict) else {},
+        payload=payload_obj if payload_obj is not None else {},
     )
 
     return jsonify({"status": "ok"}), 200
@@ -374,15 +514,45 @@ def event() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
 def collect() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
     """Receive JSON payload from client, store it and fan-out to WebSocket."""
 
+    ip = get_client_ip()
+    if _is_rate_limited(ip):
+        return jsonify({"message": "Rate limit exceeded"}), 429
+
     try:
-        data: Dict[str, Any] = request.get_json(force=True) or {}
+        data = request.get_json(force=True, silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"message": "Invalid JSON object"}), 400
+
+        for dict_field in ("browser", "performance", "fingerprints", "network", "battery", "benchmarks"):
+            val = data.get(dict_field)
+            if val is not None and not isinstance(val, dict):
+                return jsonify({"message": f"Field '{dict_field}' must be an object"}), 400
+
+        errors_val = data.get("errors")
+        if errors_val is not None and not isinstance(errors_val, list):
+            return jsonify({"message": "Field 'errors' must be a list"}), 400
+
+        for scalar_field in ("timestamp", "visitor_id", "session_id", "pageview_id"):
+            if not _is_scalar(data.get(scalar_field)):
+                return jsonify({"message": f"Field '{scalar_field}' must be a scalar"}), 400
+
+        performance = data.get("performance") or {}
+        vitals = performance.get("webVitals")
+        if vitals is not None and not isinstance(vitals, dict):
+            return jsonify({"message": "Field 'performance.webVitals' must be an object"}), 400
+        vitals = vitals or {}
+
+        timing = performance.get("timing")
+        if timing is not None and not isinstance(timing, dict):
+            return jsonify({"message": "Field 'performance.timing' must be an object"}), 400
+        timing = timing or {}
 
         insert_debug_record(
-            ip=_compute_ip_hash(ip=get_client_ip(), salt=_IP_SALT),
-            browser_info=data.get("browser", {}),
-            performance_data=data.get("performance", {}),
-            fingerprints=data.get("fingerprints", {}),
-            errors=data.get("errors", []),
+            ip=_compute_ip_hash(ip=ip, salt=_IP_SALT),
+            browser_info=data.get("browser") or {},
+            performance_data=performance,
+            fingerprints=data.get("fingerprints") or {},
+            errors=errors_val if errors_val is not None else [],
             network=data.get("network"),
             battery=data.get("battery"),
             benchmarks=data.get("benchmarks"),
@@ -393,9 +563,6 @@ def collect() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
         )
 
         # Push a lightweight update to real-time dashboards.
-        vitals = data.get("performance", {}).get("webVitals", {})
-        timing = data.get("performance", {}).get("timing", {})
-
         _socket_emit(
             "new_payload",
             {
@@ -404,29 +571,19 @@ def collect() -> tuple[dict[str, Any], int]:  # noqa: D401 – Flask view
                 "fcp": vitals.get("FCP"),
                 "fid": vitals.get("FID"),
                 "cls": vitals.get("CLS"),
-                "ttfb": timing.get("responseStart") - timing.get("navigationStart", 0)
-                if timing.get("responseStart")
-                else None,
-                "dnsTime": timing.get("domainLookupEnd") - timing.get("domainLookupStart", 0)
-                if timing.get("domainLookupEnd") and timing.get("domainLookupStart")
-                else None,
-                "connectTime": timing.get("connectEnd") - timing.get("connectStart", 0)
-                if timing.get("connectEnd") and timing.get("connectStart")
-                else None,
-                "responseTime": timing.get("responseEnd") - timing.get("responseStart", 0)
-                if timing.get("responseEnd") and timing.get("responseStart")
-                else None,
-                "domReady": timing.get("domContentLoadedEventEnd") - timing.get("navigationStart", 0)
-                if timing.get("domContentLoadedEventEnd")
-                else None,
-                "loadComplete": timing.get("loadEventEnd") - timing.get("navigationStart", 0)
-                if timing.get("loadEventEnd")
-                else None,
-                "errorCount": len(data.get("errors", [])),
+                "ttfb": _timing_diff(timing, "responseStart"),
+                "dnsTime": _timing_diff(timing, "domainLookupEnd", "domainLookupStart"),
+                "connectTime": _timing_diff(timing, "connectEnd", "connectStart"),
+                "responseTime": _timing_diff(timing, "responseEnd", "responseStart"),
+                "domReady": _timing_diff(timing, "domContentLoadedEventEnd"),
+                "loadComplete": _timing_diff(timing, "loadEventEnd"),
+                "errorCount": len(errors_val) if errors_val is not None else 0,
             },
         )
 
         return jsonify({"status": "ok"}), 200
+    except HTTPException:
+        raise
     except Exception as exc:  # pylint: disable=broad-except
         logger.exception("Error while handling /collect: %s", exc)
         return jsonify({"message": "Internal Server Error"}), 500
@@ -440,7 +597,7 @@ def health() -> tuple[dict[str, str], int]:  # noqa: D401 – Flask view
 
     • DB available and reachable   → HTTP 200 {healthy, connected}
     • DB intentionally disabled    → HTTP 200 {healthy, not_configured}
-    • DB configured but unreachable→ HTTP 503 {unhealthy, <error>}
+    • DB configured but unreachable→ HTTP 503 {unhealthy, unavailable}
     """
 
     try:
@@ -458,7 +615,7 @@ def health() -> tuple[dict[str, str], int]:  # noqa: D401 – Flask view
         return jsonify({"status": "healthy", "database": "not_configured"}), 200
     except Exception as exc:  # pylint: disable=broad-except
         logger.error("Health check failed: %s", exc)
-        return jsonify({"status": "unhealthy", "database": str(exc)}), 503
+        return jsonify({"status": "unhealthy", "database": "unavailable"}), 503
 
 
 # ---------------------------------------------------------------------------
@@ -483,12 +640,12 @@ def bandwidth():  # noqa: D401 – simple bandwidth test payload
     """
 
     try:
-        size = int(request.args.get("bytes", 500_000))  # default ≈ 0.5 MB
-        size = max(0, min(size, 5_000_000))  # cap at 5 MB safety
+        size = int(request.args.get("bytes", _BW_MAX_BYTES))  # default ≈ 0.5 MB
+        size = max(0, min(size, _BW_MAX_BYTES))
     except (TypeError, ValueError):
-        size = 500_000
+        size = _BW_MAX_BYTES
 
-    return ("x" * size, 200, {"Content-Type": "text/plain"})
+    return (_BW_BUF[:size], 200, {"Content-Type": "text/plain"})
 
 
 @app.route("/v1/context.min.js")

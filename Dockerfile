@@ -12,12 +12,12 @@ WORKDIR /app
 COPY . .
 RUN pip install uv
 
-# Copy built library from builder stage
+# Copy built library from builder stage (exclude .map files from runtime image)
 COPY --from=library-builder /build/dist/index.min.js static/v1/context.min.js
-COPY --from=library-builder /build/dist/index.min.js.map static/v1/context.min.js.map
+RUN find static -name '*.map' -delete
 
 # Install dependencies
-RUN uv sync
+RUN uv sync --frozen --no-dev
 
 # Install curl for healthcheck
 RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*

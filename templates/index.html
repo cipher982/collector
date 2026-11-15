@@ -8,8 +8,18 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='base.css') }}">
 
     <!-- 3rd-party libraries -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js" defer></script>
-    <script src="https://cdn.socket.io/4.7.4/socket.io.min.js" defer></script>
+    <script
+        src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js"
+        integrity="sha384-Emf5ZVIUiarAdhkgtqK+5/Z5qIvM6QoVrS+qAVtfyZVuD5lIHrac0me485+Antp0"
+        crossorigin="anonymous"
+        defer
+    ></script>
+    <script
+        src="https://cdn.socket.io/4.7.4/socket.io.min.js"
+        integrity="sha384-Gr6Lu2Ajx28mzwyVR8CFkULdCU7kMlZ9UthllibdOSo6qAiN+yXNHqtgdTvFXMT4"
+        crossorigin="anonymous"
+        defer
+    ></script>
     <!-- Umami Analytics: Dual tracking for project dashboard + aggregate domain -->
     <script defer src="https://analytics.drose.io/script.js" data-website-id="1296136f-1dc1-4240-851a-bbee4fac9d5f" data-domains="drose.io" data-tag="prod" data-performance="true"></script>
     <script defer src="https://analytics.drose.io/recorder.js" data-website-id="1296136f-1dc1-4240-851a-bbee4fac9d5f" data-sample-rate="1" data-mask-level="moderate" data-max-duration="1800000"></script>
@@ -28,7 +38,7 @@
         <h1>
             Browser Fingerprinting Demo
             <div class="header-links">
-                <a href="https://github.com/cipher982/collector" target="_blank" class="btn">GitHub</a>
+                <a href="https://github.com/cipher982/collector" target="_blank" rel="noopener noreferrer" class="btn">GitHub</a>
             </div>
         </h1>
         <p>Real-time browser fingerprinting metrics and system information dashboard.</p>

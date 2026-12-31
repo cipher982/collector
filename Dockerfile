@@ -18,6 +18,8 @@ RUN find static -name '*.map' -delete
 
 # Install dependencies
 RUN uv sync --frozen --no-dev
+# `uv run` must use what is installed here, not download development tools at start.
+ENV UV_NO_SYNC=1
 
 # Install curl for healthcheck
 RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
